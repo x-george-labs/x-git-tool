@@ -294,6 +294,7 @@ git-tool checkout -d ~/work-projects -b develop
 - 配置文件权限建议设置为 `600`，不要提交到 Git 仓库。
 - 优先使用配置文件，不要在命令行使用 `-k`，避免令牌出现在 shell 历史和进程列表中。
 - 定期在 GitLab 中撤销不再使用的令牌。
+- 为防止令牌跨站点泄露，`init` 会拒绝跨源重定向（不同协议、域名或端口），并校验 `GITLAB_BASE_URL` 与 `GITLAB_ACCESS_TOKEN` 的来源一致性（例如通过 `-l` 临时切换到其他地址时，不会自动复用配置文件中其他站点的令牌）。
 
 ## 六、常见问题
 
@@ -350,3 +351,19 @@ macOS 首次运行从网络下载且未签名的 `git-tool` 时，会提示“Ap
 >
 > 如果提示“应用已损坏，无法打开”，且已确认文件来源可信，可以在终端执行
 > `xattr -d com.apple.quarantine /path/to/git-tool` 移除下载隔离属性。
+
+## 授权许可
+
+本项目采用**双授权**模式：
+
+- **开源许可**：`AGPL-3.0-or-later`。个人学习、研究及开源二次开发免费，
+  但分发衍生作品或通过网络提供服务时需遵守 AGPL-3.0 的开源义务。
+- **商业许可**：如需在闭源产品中集成，或修改后闭源分发，需事先取得作者
+  x-george 的书面商业授权。
+
+商业授权咨询：**work.george@outlook.com**
+
+详见 [LICENSING.md](LICENSING.md)、[LICENSE](LICENSE)、
+[LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)、
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 及
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

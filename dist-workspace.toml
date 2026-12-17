@@ -11,5 +11,8 @@ ci = ["github"]
 hosting = ["github"]
 # No extra installers; ship plain archives (tar.xz / zip) only
 installers = []
+# LICENSE* / README are auto-included; add the remaining licensing documents
+# so every release archive carries the dual-licensing and attribution notices.
+include = ["LICENSING.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.md"]
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]

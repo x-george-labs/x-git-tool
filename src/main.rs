@@ -1,15 +1,37 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 x-george <work.george@outlook.com>
+//
+// This file is part of git-tool.
+//
+// git-tool is free software: you can redistribute it and/or modify it under the
+// terms of the GNU Affero General Public License as published by the Free
+// Software Foundation, either version 3 of the License, or (at your option) any
+// later version.
+//
+// git-tool is distributed in the hope that it will be useful, but WITHOUT ANY
+// WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+// A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+// details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with git-tool. If not, see <https://www.gnu.org/licenses/>.
+//
+// A separate commercial license is available for closed-source use; see
+// LICENSING.md and LICENSE-COMMERCIAL.md, or contact work.george@outlook.com.
+
 use std::{
     collections::HashMap,
-    fs,
+    error::Error as StdError,
+    fmt, fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
     sync::OnceLock,
 };
 
-use clap::{Arg, ArgMatches, Command};
+use clap::{Arg, ArgMatches, Command, parser::ValueSource};
 
-use reqwest::Client;
+use reqwest::{Client, Url, header::HeaderValue, redirect};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -177,6 +199,30 @@ fn translate(key: &str) -> &'static str {
             "初始化 HTTP 客户端失败: {}",
             "Failed to initialize the HTTP client: {}",
         ),
+        "err_invalid_gitlab_url" => (
+            "GitLab 地址无效 ({}): {}。请提供有效的 http:// 或 https:// 地址，且不要包含用户名、查询参数或片段。",
+            "Invalid GitLab URL ({}): {}. Provide a valid http:// or https:// URL without userinfo, query, or fragment.",
+        ),
+        "err_invalid_gitlab_group" => (
+            "GitLab 组 ID 无效 ({}): 不能包含路径分隔符、空白字符、?、# 或 ..",
+            "Invalid GitLab group ID ({}): must not contain path separators, whitespace, ?, #, or ..",
+        ),
+        "err_invalid_token_header" => (
+            "GitLab 访问令牌包含非法 HTTP 请求头字符，请检查配置。",
+            "GitLab access token contains invalid HTTP header characters; please check your configuration.",
+        ),
+        "err_cross_origin_redirect" => (
+            "已拒绝跨源重定向 ({} -> {})，防止访问令牌泄露到其他站点。请检查 GITLAB_BASE_URL 是否正确（例如协议是否为 https:// 或域名是否变更）。",
+            "Refused cross-origin redirect ({} -> {}) to prevent leaking the access token to another site. Check GITLAB_BASE_URL (for example, whether it should use https:// or a different domain).",
+        ),
+        "err_token_source_mismatch" => (
+            "已拒绝发送访问令牌以防止跨站点泄露：GITLAB_BASE_URL 来自 {}，但 GITLAB_ACCESS_TOKEN 来自 {}。请在同一来源中成对提供地址和令牌（都在同一配置分组、都在环境变量，或通过 -k 显式传入令牌）。",
+            "Refused to send access token to prevent cross-site leakage: GITLAB_BASE_URL came from {}, while GITLAB_ACCESS_TOKEN came from {}. Provide both from the same source (same config profile, both via env vars, or pass -k explicitly).",
+        ),
+        "source_cli" => ("命令行参数", "command line"),
+        "source_env" => ("环境变量", "environment variable"),
+        "source_profile" => ("配置分组 [{}]", "config profile [{}]"),
+        "source_shared" => ("配置文件顶层共享区", "shared config section"),
         "err_request" => (
             "请求 GitLab 失败: {}。请检查网络连接、GitLab 地址和代理设置。",
             "Failed to request GitLab: {}. Check your network, GitLab URL, and proxy settings.",
@@ -288,7 +334,7 @@ async fn main() {
 fn build_cli() -> Command {
     Command::new("git-tool")
         .version("1.0")
-        .author("xgeorge")
+        .author("x-george <work.george@outlook.com>")
         .about(tr!("about"))
         .subcommand_required(true)
         .arg_required_else_help(true)
@@ -496,12 +542,57 @@ impl AppConfig {
     /// 按“当前分组 > 顶层共享配置”的顺序读取配置项。
     /// 分组内没有的键会回退到顶层，方便把提交身份等公共项只写一次。
     fn get(&self, key: &str) -> Option<&str> {
-        self.profile
-            .as_ref()
-            .and_then(|name| self.file.profiles.get(name))
-            .and_then(|values| values.get(key))
-            .or_else(|| self.file.shared.get(key))
+        self.get_with_source(key).map(|(value, _)| value)
+    }
+
+    /// 读取配置项并同时返回其来源（当前分组或顶层共享区），用于校验令牌绑定范围。
+    fn get_with_source(&self, key: &str) -> Option<(&str, SettingSource)> {
+        if let Some(name) = &self.profile {
+            if let Some(value) = self
+                .file
+                .profiles
+                .get(name)
+                .and_then(|values| values.get(key))
+            {
+                return Some((value.as_str(), SettingSource::ConfigProfile(name.clone())));
+            }
+        }
+        self.file
+            .shared
+            .get(key)
+            .map(|value| (value.as_str(), SettingSource::ConfigShared))
+    }
+
+    /// 获取某个配置分组所绑定的 `GITLAB_BASE_URL`（分组内优先，否则回退到顶层共享区）。
+    fn profile_bound_base_url(&self, profile_name: &str) -> Option<&str> {
+        self.file
+            .profiles
+            .get(profile_name)
+            .and_then(|values| values.get("GITLAB_BASE_URL"))
+            .or_else(|| self.file.shared.get("GITLAB_BASE_URL"))
             .map(String::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
+}
+
+/// 配置项的实际来源，用于防止来自某站点的令牌被意外发送到另一站点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SettingSource {
+    CommandLine,
+    EnvVar,
+    ConfigProfile(String),
+    ConfigShared,
+}
+
+impl SettingSource {
+    fn display_label(&self) -> String {
+        match self {
+            SettingSource::CommandLine => tr!("source_cli"),
+            SettingSource::EnvVar => tr!("source_env"),
+            SettingSource::ConfigProfile(name) => tr!("source_profile", name),
+            SettingSource::ConfigShared => tr!("source_shared"),
+        }
     }
 }
 
@@ -601,28 +692,35 @@ fn env_file_path(matches: &ArgMatches) -> PathBuf {
         .unwrap_or_else(default_env_file)
 }
 
-/// 按优先级解析必填配置：
+/// 按优先级解析必填配置并返回其来源：
 /// 1. 命令行参数
 /// 2. 进程环境变量（由 clap 的 `.env(...)` 自动注入为参数值）
 /// 3. 当前分组，最后回退到顶层共享配置
 ///
 /// 都缺失时直接终止程序，避免带着空值继续请求导致难以理解的错误。
-fn resolve_required(
+fn resolve_required_with_source(
     matches: &ArgMatches,
     config: &AppConfig,
     arg_id: &str,
     env_key: &str,
-) -> String {
+) -> (String, SettingSource) {
     if let Some(value) = matches
         .get_one::<String>(arg_id)
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
     {
-        return value.to_string();
+        let source = match matches.value_source(arg_id) {
+            Some(ValueSource::EnvVariable) => SettingSource::EnvVar,
+            _ => SettingSource::CommandLine,
+        };
+        return (value.to_string(), source);
     }
 
-    if let Some(value) = config.get(env_key).map(str::trim).filter(|v| !v.is_empty()) {
-        return value.to_string();
+    if let Some((value, source)) = config.get_with_source(env_key) {
+        let value = value.trim();
+        if !value.is_empty() {
+            return (value.to_string(), source);
+        }
     }
 
     let message = tr_fmt(
@@ -650,14 +748,14 @@ fn resolve_optional(config: &AppConfig, env_key: &str) -> Option<String> {
         })
 }
 
-/// 解析 GitLab 实例地址，来源优先级见 [`resolve_required`]。
-fn resolve_gitlab_base(matches: &ArgMatches, config: &AppConfig) -> String {
-    resolve_required(matches, config, "gitlab_base", "GITLAB_BASE_URL")
+/// 解析 GitLab 实例地址及其来源，优先级见 [`resolve_required_with_source`]。
+fn resolve_gitlab_base(matches: &ArgMatches, config: &AppConfig) -> (String, SettingSource) {
+    resolve_required_with_source(matches, config, "gitlab_base", "GITLAB_BASE_URL")
 }
 
-/// 解析 GitLab 访问令牌，来源优先级见 [`resolve_required`]。
-fn resolve_access_token(matches: &ArgMatches, config: &AppConfig) -> String {
-    resolve_required(
+/// 解析 GitLab 访问令牌及其来源，优先级见 [`resolve_required_with_source`]。
+fn resolve_access_token(matches: &ArgMatches, config: &AppConfig) -> (String, SettingSource) {
+    resolve_required_with_source(
         matches,
         config,
         "gitlab_access_token",
@@ -665,16 +763,255 @@ fn resolve_access_token(matches: &ArgMatches, config: &AppConfig) -> String {
     )
 }
 
+/// 校验并解析 GitLab 实例地址，防止协议异常、authority 伪装或查询/片段注入。
+fn parse_gitlab_base_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed).map_err(|e| tr!("err_invalid_gitlab_url", trimmed, e))?;
+
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(tr!(
+            "err_invalid_gitlab_url",
+            trimmed,
+            format!("unsupported scheme '{}'", url.scheme())
+        ));
+    }
+    if url.host().is_none() || !url.origin().is_tuple() {
+        return Err(tr!("err_invalid_gitlab_url", trimmed, "missing host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(tr!(
+            "err_invalid_gitlab_url",
+            trimmed,
+            "userinfo is not allowed"
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(tr!(
+            "err_invalid_gitlab_url",
+            trimmed,
+            "query or fragment is not allowed"
+        ));
+    }
+
+    Ok(url)
+}
+
+/// 严格判断两个 URL 是否同源（协议、规范化主机名与有效端口完全一致）。
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.origin().is_tuple() && a.origin() == b.origin()
+}
+
+/// 构造 GitLab 项目列表 API URL，并确保组 ID 无法篡改路径、查询或目标站点。
+fn build_projects_api_url(base_url: &Url, group_id: &str) -> Result<Url, String> {
+    let group_id = group_id.trim();
+    if group_id.is_empty()
+        || group_id == "."
+        || group_id == ".."
+        || group_id.contains("..")
+        || group_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+    {
+        return Err(tr!("err_invalid_gitlab_group", group_id));
+    }
+
+    let raw_api_url = format!(
+        "{}/api/v4/groups/{}/projects",
+        base_url.as_str().trim_end_matches('/'),
+        group_id
+    );
+    let api_url =
+        Url::parse(&raw_api_url).map_err(|e| tr!("err_invalid_gitlab_url", raw_api_url, e))?;
+    if !is_same_origin(base_url, &api_url) {
+        return Err(tr!(
+            "err_invalid_gitlab_url",
+            raw_api_url,
+            "origin mismatch"
+        ));
+    }
+
+    Ok(api_url)
+}
+
+/// 校验 `GITLAB_BASE_URL` 与 `GITLAB_ACCESS_TOKEN` 的来源绑定关系，
+/// 防止将某站点配置分组或环境变量中的令牌意外发送到另一个站点。
+fn validate_token_binding(
+    base_url: &Url,
+    base_source: &SettingSource,
+    token_source: &SettingSource,
+    config: &AppConfig,
+    env_base_url: Option<&str>,
+) -> Result<(), String> {
+    // 同一来源（同为命令行、同为环境变量、同一配置分组或同为顶层共享区）天然匹配。
+    if base_source == token_source {
+        return Ok(());
+    }
+
+    // 用户本次在命令行显式传入 -k，视为明确指定用于当前目标。
+    if *token_source == SettingSource::CommandLine {
+        return Ok(());
+    }
+
+    let matches_bound_url = |bound_raw: Option<&str>| -> bool {
+        bound_raw
+            .and_then(|raw| parse_gitlab_base_url(raw).ok())
+            .map(|bound_url| is_same_origin(&bound_url, base_url))
+            .unwrap_or(false)
+    };
+
+    let allowed = match token_source {
+        SettingSource::CommandLine => true,
+        // 令牌来自配置分组：目标站点必须与该分组绑定的 GITLAB_BASE_URL 同源。
+        SettingSource::ConfigProfile(profile_name) => {
+            matches_bound_url(config.profile_bound_base_url(profile_name))
+        }
+        // 令牌来自顶层共享区：目标站点必须与顶层共享区的 GITLAB_BASE_URL 同源，
+        // 防止分组覆写 GITLAB_BASE_URL 后误用顶层旧令牌。
+        SettingSource::ConfigShared => {
+            let shared_url = config
+                .file
+                .shared
+                .get("GITLAB_BASE_URL")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            matches_bound_url(shared_url)
+        }
+        // 令牌来自环境变量：仅允许搭配命令行 -l 且环境变量未绑定其他站点；
+        // 不允许环境变量令牌静默覆盖配置分组/共享区中的站点请求。
+        SettingSource::EnvVar => match base_source {
+            SettingSource::CommandLine => {
+                let env_base = env_base_url.map(str::trim).filter(|v| !v.is_empty());
+                match env_base {
+                    None => true,
+                    Some(raw) => matches_bound_url(Some(raw)),
+                }
+            }
+            SettingSource::EnvVar => true,
+            SettingSource::ConfigProfile(_) | SettingSource::ConfigShared => false,
+        },
+    };
+
+    if allowed {
+        Ok(())
+    } else {
+        Err(tr!(
+            "err_token_source_mismatch",
+            base_source.display_label(),
+            token_source.display_label()
+        ))
+    }
+}
+
+/// 跨源重定向拦截错误：用于阻断 `reqwest` 将 `PRIVATE-TOKEN` 转发到其他站点或降级协议。
+#[derive(Debug)]
+struct CrossOriginRedirectError {
+    from: String,
+    to: String,
+}
+
+impl fmt::Display for CrossOriginRedirectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "blocked cross-origin redirect from {} to {}",
+            self.from, self.to
+        )
+    }
+}
+
+impl StdError for CrossOriginRedirectError {}
+
+/// 移除 URL 中的凭证、查询参数和片段，仅保留安全可展示的来源与路径。
+fn sanitize_url_for_display(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.set_query(None);
+    sanitized.set_fragment(None);
+    sanitized.to_string()
+}
+
+/// 构造仅允许同源重定向的策略：
+/// `reqwest` 默认只对 `Authorization`/`Cookie` 等标准头做跨源剥离，不会剥离
+/// GitLab 使用的自定义头 `PRIVATE-TOKEN`；此处在发往不同协议、主机或端口前直接阻断。
+fn build_same_origin_redirect_policy(expected_url: &Url) -> redirect::Policy {
+    let expected_origin = expected_url.origin();
+    let expected_display = sanitize_url_for_display(expected_url);
+
+    redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if attempt.url().origin().is_tuple() && attempt.url().origin() == expected_origin {
+            attempt.follow()
+        } else {
+            let from = attempt
+                .previous()
+                .first()
+                .map(sanitize_url_for_display)
+                .unwrap_or_else(|| expected_display.clone());
+            let to = sanitize_url_for_display(attempt.url());
+            attempt.error(CrossOriginRedirectError { from, to })
+        }
+    })
+}
+
+/// 构造带同源重定向保护的 GitLab HTTP 客户端。
+fn build_gitlab_client(expected_url: &Url) -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .redirect(build_same_origin_redirect_policy(expected_url))
+        .build()
+}
+
+/// 从 `reqwest::Error` 错误链中提取跨源重定向拦截错误，以便输出明确的本地化提示。
+fn find_cross_origin_redirect_error<'a>(
+    err: &'a (dyn StdError + 'static),
+) -> Option<&'a CrossOriginRedirectError> {
+    let mut current: Option<&'a (dyn StdError + 'static)> = Some(err);
+    while let Some(e) = current {
+        if let Some(redirect_err) = e.downcast_ref::<CrossOriginRedirectError>() {
+            return Some(redirect_err);
+        }
+        current = e.source();
+    }
+    None
+}
+
+/// 构造脱敏标记的 `PRIVATE-TOKEN` 请求头值。
+fn build_private_token_header(token: &str) -> Result<HeaderValue, String> {
+    let mut header =
+        HeaderValue::from_str(token).map_err(|_| tr!("err_invalid_token_header"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
 async fn init_repo(sub_matches: &ArgMatches) {
     // 配置只读取一次，后续所有键都从同一份快照解析，避免文件在运行中被修改
     // 导致不同配置项来自不同分组。
     let config = AppConfig::load(sub_matches);
-    let gitlab_base = resolve_gitlab_base(sub_matches, &config);
+    let (gitlab_base, gitlab_base_source) = resolve_gitlab_base(sub_matches, &config);
     // 组 ID 只能由命令行实时传入，clap 的 required 已保证此处一定有值。
     let gitlab_repo_group = sub_matches
         .get_one::<String>("gitlab_repo_group")
         .unwrap_or_else(|| fail(tr!("err_gitlab_group")));
-    let gitlab_access_token = resolve_access_token(sub_matches, &config);
+    let (gitlab_access_token, token_source) = resolve_access_token(sub_matches, &config);
+
+    let base_url = parse_gitlab_base_url(&gitlab_base).unwrap_or_else(|msg| fail(msg));
+    let env_base_url = std::env::var("GITLAB_BASE_URL").ok();
+    validate_token_binding(
+        &base_url,
+        &gitlab_base_source,
+        &token_source,
+        &config,
+        env_base_url.as_deref(),
+    )
+    .unwrap_or_else(|msg| fail(msg));
+    let api_url =
+        build_projects_api_url(&base_url, gitlab_repo_group).unwrap_or_else(|msg| fail(msg));
+    let token_header =
+        build_private_token_header(&gitlab_access_token).unwrap_or_else(|msg| fail(msg));
+
     let commit_user_name = resolve_optional(&config, "GITLAB_COMMIT_USER_NAME");
     let commit_user_email = resolve_optional(&config, "GITLAB_COMMIT_USER_EMAIL");
     let directory = sub_matches
@@ -697,22 +1034,33 @@ async fn init_repo(sub_matches: &ArgMatches) {
         tr!("init_gitlab_token", mask_token(&gitlab_access_token))
     );
 
-    let api_url = format!(
-        "{}/api/v4/groups/{}/projects",
-        gitlab_base, gitlab_repo_group
-    );
-
-    // 使用可返回错误的客户端构建方式；初始化失败时给出明确提示。
-    let client = Client::builder()
-        .build()
-        .unwrap_or_else(|e| fail(tr!("err_client", e)));
+    // 限制客户端仅允许同源重定向，避免 PRIVATE-TOKEN 在跨站点/降级重定向时泄露。
+    let client =
+        build_gitlab_client(&base_url).unwrap_or_else(|e| fail(tr!("err_client", e)));
     outln!("{}", tr!("request_url", api_url));
     let response = client
-        .get(&api_url)
-        .header("PRIVATE-TOKEN", gitlab_access_token.as_str())
+        .get(api_url.clone())
+        .header("PRIVATE-TOKEN", token_header)
         .send()
         .await
-        .unwrap_or_else(|e| fail(tr!("err_request", e)));
+        .unwrap_or_else(|e| {
+            if let Some(redirect_err) = find_cross_origin_redirect_error(&e) {
+                fail(tr!(
+                    "err_cross_origin_redirect",
+                    redirect_err.from,
+                    redirect_err.to
+                ));
+            }
+            fail(tr!("err_request", e))
+        });
+
+    if !is_same_origin(&base_url, response.url()) {
+        fail(tr!(
+            "err_cross_origin_redirect",
+            sanitize_url_for_display(&api_url),
+            sanitize_url_for_display(response.url())
+        ));
+    }
 
     let status = response.status();
     outln!("{}", tr!("http_status", status));
@@ -962,4 +1310,416 @@ fn run_git(repo_path: &std::path::Path, args: &[&str]) -> bool {
         tr!("git_done", args.join(" "), status.code().unwrap_or(-1))
     );
     status.success()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn make_config(
+        shared: &[(&str, &str)],
+        profiles: &[(&str, &[(&str, &str)])],
+        selected: Option<&str>,
+    ) -> AppConfig {
+        let mut file = ConfigFile::default();
+        for (k, v) in shared {
+            file.shared.insert((*k).to_string(), (*v).to_string());
+        }
+        for (name, entries) in profiles {
+            let mut map = HashMap::new();
+            for (k, v) in *entries {
+                map.insert((*k).to_string(), (*v).to_string());
+            }
+            file.profiles.insert((*name).to_string(), map);
+        }
+        AppConfig {
+            path: PathBuf::from(".git-tool-env"),
+            file,
+            profile: selected.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn parse_gitlab_base_url_validates_scheme_userinfo_and_query() {
+        assert!(parse_gitlab_base_url("https://gitlab.example.com").is_ok());
+        assert!(parse_gitlab_base_url("https://gitlab.example.com/").is_ok());
+        assert!(parse_gitlab_base_url("https://gitlab.example.com:8443/gitlab").is_ok());
+        assert!(parse_gitlab_base_url("http://127.0.0.1:8080").is_ok());
+
+        assert!(parse_gitlab_base_url("https://gitlab.example.com@evil.com").is_err());
+        assert!(parse_gitlab_base_url("https://user:pass@gitlab.example.com").is_err());
+        assert!(parse_gitlab_base_url("ftp://gitlab.example.com").is_err());
+        assert!(parse_gitlab_base_url("file:///etc/passwd").is_err());
+        assert!(parse_gitlab_base_url("https://gitlab.example.com?x=1").is_err());
+        assert!(parse_gitlab_base_url("https://gitlab.example.com#frag").is_err());
+    }
+
+    #[test]
+    fn build_projects_api_url_blocks_traversal_and_preserves_valid_groups() {
+        let base = parse_gitlab_base_url("https://gitlab.example.com/").unwrap();
+        let api = build_projects_api_url(&base, "123").unwrap();
+        assert_eq!(
+            api.as_str(),
+            "https://gitlab.example.com/api/v4/groups/123/projects"
+        );
+
+        let encoded = build_projects_api_url(&base, "parent%2Fchild").unwrap();
+        assert_eq!(
+            encoded.as_str(),
+            "https://gitlab.example.com/api/v4/groups/parent%2Fchild/projects"
+        );
+
+        assert!(build_projects_api_url(&base, "../other").is_err());
+        assert!(build_projects_api_url(&base, "123/projects").is_err());
+        assert!(build_projects_api_url(&base, "123?foo=bar").is_err());
+        assert!(build_projects_api_url(&base, "123#frag").is_err());
+        assert!(build_projects_api_url(&base, "   ").is_err());
+    }
+
+    #[test]
+    fn same_origin_checks_scheme_host_and_port() {
+        let base = Url::parse("https://gitlab.example.com/api/v4/groups/1/projects").unwrap();
+        let same_default_port =
+            Url::parse("https://GITLAB.EXAMPLE.COM:443/api/v4/groups/2/projects").unwrap();
+        let diff_host = Url::parse("https://evil.example.com/api/v4/groups/1/projects").unwrap();
+        let diff_subdomain =
+            Url::parse("https://sub.gitlab.example.com/api/v4/groups/1/projects").unwrap();
+        let diff_port =
+            Url::parse("https://gitlab.example.com:8443/api/v4/groups/1/projects").unwrap();
+        let downgrade = Url::parse("http://gitlab.example.com/api/v4/groups/1/projects").unwrap();
+
+        assert!(is_same_origin(&base, &same_default_port));
+        assert!(!is_same_origin(&base, &diff_host));
+        assert!(!is_same_origin(&base, &diff_subdomain));
+        assert!(!is_same_origin(&base, &diff_port));
+        assert!(!is_same_origin(&base, &downgrade));
+    }
+
+    #[test]
+    fn private_token_header_is_sensitive_and_redacts_errors() {
+        let header = build_private_token_header("glpat-secret-value-123").unwrap();
+        assert!(header.is_sensitive());
+
+        let err = build_private_token_header("glpat-secret\r\nEvil: 1").unwrap_err();
+        assert!(!err.contains("glpat-secret"));
+    }
+
+    #[test]
+    fn token_binding_allows_safe_pairs_and_blocks_cross_site_mixes() {
+        let work_url = parse_gitlab_base_url("https://gitlab.work.com").unwrap();
+        let personal_url = parse_gitlab_base_url("https://gitlab.com").unwrap();
+        let other_url = parse_gitlab_base_url("https://gitlab.other.com").unwrap();
+
+        let cfg = make_config(
+            &[
+                ("GITLAB_BASE_URL", "https://gitlab.work.com"),
+                ("GITLAB_ACCESS_TOKEN", "shared-work-token"),
+            ],
+            &[
+                (
+                    "work",
+                    &[
+                        ("GITLAB_BASE_URL", "https://gitlab.work.com"),
+                        ("GITLAB_ACCESS_TOKEN", "work-token"),
+                    ],
+                ),
+                ("personal", &[("GITLAB_BASE_URL", "https://gitlab.com")]),
+                ("team-a", &[("GITLAB_ACCESS_TOKEN", "team-a-token")]),
+            ],
+            Some("work"),
+        );
+
+        // Same source combinations are allowed.
+        assert!(
+            validate_token_binding(
+                &work_url,
+                &SettingSource::ConfigProfile("work".into()),
+                &SettingSource::ConfigProfile("work".into()),
+                &cfg,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_token_binding(
+                &other_url,
+                &SettingSource::CommandLine,
+                &SettingSource::CommandLine,
+                &cfg,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_token_binding(
+                &other_url,
+                &SettingSource::EnvVar,
+                &SettingSource::EnvVar,
+                &cfg,
+                Some("https://gitlab.other.com"),
+            )
+            .is_ok()
+        );
+
+        // Explicit CLI -k is allowed for a profile URL.
+        assert!(
+            validate_token_binding(
+                &personal_url,
+                &SettingSource::ConfigProfile("personal".into()),
+                &SettingSource::CommandLine,
+                &cfg,
+                None,
+            )
+            .is_ok()
+        );
+
+        // Profile inheriting shared base URL with its own token is allowed.
+        assert!(
+            validate_token_binding(
+                &work_url,
+                &SettingSource::ConfigShared,
+                &SettingSource::ConfigProfile("team-a".into()),
+                &cfg,
+                None,
+            )
+            .is_ok()
+        );
+
+        // CLI -l matching exact same origin as [work] is allowed.
+        let work_url_slash = parse_gitlab_base_url("https://gitlab.work.com/").unwrap();
+        assert!(
+            validate_token_binding(
+                &work_url_slash,
+                &SettingSource::CommandLine,
+                &SettingSource::ConfigProfile("work".into()),
+                &cfg,
+                None,
+            )
+            .is_ok()
+        );
+
+        // CLI -l with different origin MUST NOT reuse [work] token.
+        assert!(
+            validate_token_binding(
+                &other_url,
+                &SettingSource::CommandLine,
+                &SettingSource::ConfigProfile("work".into()),
+                &cfg,
+                None,
+            )
+            .is_err()
+        );
+
+        // Env GITLAB_BASE_URL with different origin MUST NOT reuse [work] token.
+        assert!(
+            validate_token_binding(
+                &other_url,
+                &SettingSource::EnvVar,
+                &SettingSource::ConfigProfile("work".into()),
+                &cfg,
+                Some("https://gitlab.other.com"),
+            )
+            .is_err()
+        );
+
+        // [personal] overriding GITLAB_BASE_URL MUST NOT inherit shared token from another site.
+        assert!(
+            validate_token_binding(
+                &personal_url,
+                &SettingSource::ConfigProfile("personal".into()),
+                &SettingSource::ConfigShared,
+                &cfg,
+                None,
+            )
+            .is_err()
+        );
+
+        // Stale env GITLAB_ACCESS_TOKEN MUST NOT override a config profile's site.
+        assert!(
+            validate_token_binding(
+                &personal_url,
+                &SettingSource::ConfigProfile("personal".into()),
+                &SettingSource::EnvVar,
+                &cfg,
+                None,
+            )
+            .is_err()
+        );
+
+        // CLI -l + env token allowed only when env GITLAB_BASE_URL is unset or matches origin.
+        assert!(
+            validate_token_binding(
+                &other_url,
+                &SettingSource::CommandLine,
+                &SettingSource::EnvVar,
+                &cfg,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_token_binding(
+                &other_url,
+                &SettingSource::CommandLine,
+                &SettingSource::EnvVar,
+                &cfg,
+                Some("https://gitlab.work.com"),
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_is_followed_and_keeps_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // First request: 302 same-origin redirect.
+            let (mut stream1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream1.read(&mut buf).await.unwrap();
+            let resp1 = "HTTP/1.1 302 Found\r\nLocation: /api/v4/groups/123/projects?final=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream1.write_all(resp1.as_bytes()).await.unwrap();
+            drop(stream1);
+
+            // Second request: verify token header is present and respond 200.
+            let (mut stream2, _) = listener.accept().await.unwrap();
+            let n = stream2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req2.contains("private-token: glpat-same-origin"));
+            let resp2 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+            stream2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let base_url = Url::parse(&format!("http://{}", addr)).unwrap();
+        let api_url = build_projects_api_url(&base_url, "123").unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(build_same_origin_redirect_policy(&base_url))
+            .build()
+            .unwrap();
+        let token_header = build_private_token_header("glpat-same-origin").unwrap();
+
+        let resp = client
+            .get(api_url)
+            .header("PRIVATE-TOKEN", token_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "[]");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_is_blocked_and_never_leaks_token() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+
+        // Victim/attacker server on a different origin (different port).
+        let target_server = tokio::spawn(async move {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+                if let Ok((mut stream, _)) = target_listener.accept().await {
+                    target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+                        .await;
+                }
+            })
+            .await;
+        });
+
+        // Origin server redirects to the other origin.
+        let origin_server = tokio::spawn(async move {
+            let (mut stream, _) = origin_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{}/steal?token_check=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                target_addr
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let base_url = Url::parse(&format!("http://{}", origin_addr)).unwrap();
+        let api_url = build_projects_api_url(&base_url, "123").unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(build_same_origin_redirect_policy(&base_url))
+            .build()
+            .unwrap();
+        let token_header = build_private_token_header("glpat-super-secret").unwrap();
+
+        let err = client
+            .get(api_url)
+            .header("PRIVATE-TOKEN", token_header)
+            .send()
+            .await
+            .unwrap_err();
+
+        let redirect_err = find_cross_origin_redirect_error(&err)
+            .expect("expected CrossOriginRedirectError in error chain");
+        assert!(redirect_err.from.contains(&origin_addr.to_string()));
+        assert!(redirect_err.to.contains(&target_addr.to_string()));
+        assert!(!redirect_err.to.contains("token_check=1"));
+
+        origin_server.await.unwrap();
+        target_server.await.unwrap();
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "cross-origin target server must never receive a request or token"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_host_and_scheme_redirect_is_blocked() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://attacker.invalid/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let base_url = Url::parse(&format!("http://{}", addr)).unwrap();
+        let api_url = build_projects_api_url(&base_url, "123").unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(build_same_origin_redirect_policy(&base_url))
+            .build()
+            .unwrap();
+        let token_header = build_private_token_header("glpat-super-secret").unwrap();
+
+        let err = client
+            .get(api_url)
+            .header("PRIVATE-TOKEN", token_header)
+            .send()
+            .await
+            .unwrap_err();
+
+        let redirect_err = find_cross_origin_redirect_error(&err)
+            .expect("expected CrossOriginRedirectError for cross-host redirect");
+        assert_eq!(redirect_err.to, "https://attacker.invalid/collect");
+        server.await.unwrap();
+    }
 }
